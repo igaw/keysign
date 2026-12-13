@@ -164,6 +164,39 @@ x  0123456789ABCDEF  no       -       -       -     Carol Example <carol@example
 The signed count comes from your keyring, so a key deleted by `clean` shows
 `no` / `-`; the `sent` column still shows its mails.
 
+## Receiving signatures on your own key
+
+The other direction: people signed your key and mailed it back (caff,
+keysign, or by hand).
+
+```sh
+keysign receive -n ~/Maildir      # dry run: what would be imported
+keysign receive ~/Maildir         # a maildir, a directory or mail files
+```
+
+For every mail, keysign finds the copies of your key in it: attached,
+inline, or inside an encrypted part. It decrypts those with gpg, which may
+ask for your PIN or passphrase. Other keys in a mail are ignored. Each new
+signature is checked against the signer's key, which keysign looks up in
+your keyring, the kernel.org pgpkeys repo, the WKD of the sender's address
+and the keyservers. That key is used only for the check, in a scratch
+keyring, and never imported into yours. A signature that doesn't verify is
+dropped (`BAD`).
+
+If a signer's key is found nowhere, keysign asks whether to import their
+signatures unchecked (`--unverified ask`, the default; without a terminal
+it skips them). `--unverified skip` or `--unverified import` decides that
+up front.
+
+Mails that are fully processed are remembered in `mail/received` (by
+content) and skipped next time, so a new batch can go into the same maildir.
+Mails that couldn't be decrypted, or have skipped signatures, come up again;
+`--again` processes every mail.
+
+Then publish the updated key, e.g. `gpg --keyserver
+hkps://keyserver.ubuntu.com --send-key <fpr>` and, for kernel.org, `gpg -a
+--export <fpr> | mail -s <your address> keys@linux.kernel.org`.
+
 ## Development
 
 ```sh
@@ -201,6 +234,7 @@ mypy, on every push and pull request.
 | `*.keys`                     | key lists (yours, not tracked by git)         |
 | `mail/outbox/`, `mail/sent/` | prepared and sent mails                       |
 | `mail/imported`              | keys imported by `fetch`, used by `clean`     |
+| `mail/received`              | mails processed by `receive`                  |
 
 ## License
 

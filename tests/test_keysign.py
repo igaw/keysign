@@ -687,3 +687,223 @@ class TestAdd(KeysignTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReceive(KeysignTestCase):
+    """Others (alice, bob in SRC) sign our key (signer) and mail it back."""
+
+    def setUp(self):
+        super().setUp()
+        self.uid = "Test Signer <signer@example.net>"
+        # Our public key in SRC, so alice and bob can sign it.
+        gpg_in(
+            self.src,
+            "--import",
+            input=gpg_in(self.home, "--export", self.signer),
+        )
+        self.inbox = self.dir / "Maildir"
+        for sub in ("new", "cur", "tmp"):
+            (self.inbox / sub).mkdir(parents=True)
+
+    def signed_copy(self, by):
+        """Our key with a certification by `by`, made in a copy of SRC."""
+        home = Path(tempfile.mkdtemp(dir=self.tmp))
+        home.chmod(0o700)
+        shutil.copytree(
+            self.src,
+            home,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("S.*"),
+        )
+        gpg_in(
+            home, "--default-key", by, "--yes", "--quick-sign-key", self.signer
+        )
+        data = gpg_in(
+            home,
+            "--armor",
+            "--export",
+            "--export-filter",
+            f"keep-uid=uid = {self.uid}",
+            self.signer,
+        )
+        kill_agent(home)
+        return data
+
+    def encrypted_mail(self, by, sender):
+        """caff/keysign style: PGP/MIME, encrypted to us."""
+        inner = (
+            b"Content-Type: multipart/mixed; boundary=XX\n\nhi\n--XX\n"
+            b"Content-Type: application/pgp-keys\n\n"
+            + self.signed_copy(by)
+            + b"\n--XX--\n"
+        )
+        enc = gpg_in(
+            self.src,
+            "--armor",
+            "--encrypt",
+            "--trust-model",
+            "always",
+            "--recipient",
+            self.signer,
+            input=inner,
+        )
+        return (
+            (
+                f"From: {sender}\nSubject: Your signed PGP key\n"
+                "Content-Type: multipart/encrypted; "
+                'protocol="application/pgp-encrypted"; boundary=YY\n\n'
+                "--YY\nContent-Type: application/pgp-encrypted\n\nVersion: 1\n"
+                "--YY\nContent-Type: application/octet-stream\n\n"
+            ).encode()
+            + enc
+            + b"\n--YY--\n"
+        )
+
+    def deliver(self, name, data):
+        (self.inbox / "new" / name).write_bytes(data)
+
+    def certifiers(self):
+        out = gpg_in(
+            self.home, "--with-colons", "--list-sigs", self.signer
+        ).decode()
+        return {
+            line.split(":")[4]
+            for line in out.splitlines()
+            if line.startswith("sig:")
+        } - {self.signer[-16:]}
+
+    def test_encrypted_mail_checked_and_imported_once(self):
+        self.publish_kernel_org(self.alice)
+        self.deliver(
+            "1", self.encrypted_mail(self.alice, "Alice <alice@example.org>")
+        )
+        out, _ = self.run_cli("receive", "-n", str(self.inbox))
+        self.assertIn("new ", out)
+        self.assertEqual(self.certifiers(), set())
+
+        out, _ = self.run_cli("receive", str(self.inbox))
+        self.assertIn("1 new signature", out)
+        self.assertEqual(self.certifiers(), {self.alice[-16:]})
+        # The signer's key stays out of our keyring.
+        self.assertNotIn(self.alice, self.local_fprs())
+
+        out, _ = self.run_cli("receive", str(self.inbox))
+        self.assertIn("0 mail(s)", out)
+
+    def test_signer_from_keyserver(self):
+        self.net["ks.test"] = self.export(self.alice)
+        self.deliver("1", self.encrypted_mail(self.alice, "a@example.org"))
+        out, _ = self.run_cli("receive", str(self.inbox))
+        self.assertIn("ks.test", out)
+        self.assertEqual(self.certifiers(), {self.alice[-16:]})
+
+    def test_unknown_signer(self):
+        self.deliver("1", self.encrypted_mail(self.bob, "bob@example.org"))
+        out, _ = self.run_cli(
+            "receive", "--unverified", "skip", str(self.inbox)
+        )
+        self.assertIn("unknown", out)
+        self.assertIn("skip ", out)
+        self.assertEqual(self.certifiers(), set())
+
+        # Not finished: it comes up again, and can be taken unchecked.
+        out, _ = self.run_cli(
+            "receive", "--unverified", "import", str(self.inbox)
+        )
+        self.assertIn("UNCHECKED", out)
+        self.assertEqual(self.certifiers(), {self.bob[-16:]})
+
+    def test_ask_without_terminal_skips(self):
+        self.deliver("1", self.encrypted_mail(self.bob, "bob@example.org"))
+        with mock.patch.object(sys, "stdin", io.StringIO("y\n")):
+            self.run_cli("receive", str(self.inbox))
+        self.assertEqual(self.certifiers(), set())
+
+    def test_ask_yes(self):
+        self.deliver("1", self.encrypted_mail(self.bob, "bob@example.org"))
+        with mock.patch.object(keysign, "ask", return_value=True):
+            out, _ = self.run_cli("receive", str(self.inbox))
+        self.assertIn("UNCHECKED", out)
+        self.assertEqual(self.certifiers(), {self.bob[-16:]})
+
+    def test_inline_key_and_other_keys_ignored(self):
+        self.publish_kernel_org(self.alice)
+        body = (
+            b"From: alice@example.org\nSubject: GPG key\n\nhere you go\n\n"
+            + self.signed_copy(self.alice)
+            + b"\nand mallory's, for no reason:\n"
+            + self.export(self.mallory)
+        )
+        (self.dir / "plain.eml").write_bytes(body)
+        out, _ = self.run_cli("receive", str(self.dir / "plain.eml"))
+        self.assertIn("ignore   other key " + self.mallory, out)
+        self.assertEqual(self.certifiers(), {self.alice[-16:]})
+        self.assertNotIn(self.mallory, self.local_fprs())
+
+    def test_undecryptable_mail_stays_open(self):
+        enc = gpg_in(
+            self.src,
+            "--armor",
+            "--encrypt",
+            "--trust-model",
+            "always",
+            "--recipient",
+            self.carol,
+            input=b"x",
+        )
+        self.deliver("1", b"From: x@example.org\n\n" + enc)
+        out, _ = self.run_cli("receive", str(self.inbox))
+        self.assertIn("cannot decrypt", out)
+        out, _ = self.run_cli("receive", str(self.inbox))
+        self.assertIn("1 mail(s)", out)
+
+    def test_bad_signature_is_not_imported(self):
+        self.publish_kernel_org(self.alice)
+        signed = gpg_in(
+            self.src, "--dearmor", input=self.signed_copy(self.alice)
+        )
+        forged = corrupt_signature_by(signed, self.alice[-16:])
+        (self.dir / "forged.eml").write_bytes(
+            b"From: alice@example.org\n\n"
+            + gpg_in(self.src, "--enarmor", input=forged).replace(
+                b"PGP ARMORED FILE", b"PGP PUBLIC KEY BLOCK"
+            )
+        )
+        out, _ = self.run_cli("receive", str(self.dir / "forged.eml"))
+        self.assertIn("BAD", out)
+        self.assertEqual(self.certifiers(), set())
+
+
+def packets(data):
+    """(tag, header length, body length) of each OpenPGP packet."""
+    i = 0
+    while i < len(data):
+        b = data[i]
+        if b & 0x40:  # new format
+            tag, n = b & 0x3F, data[i + 1]
+            if n < 192:
+                hl, bl = 2, n
+            elif n < 224:
+                hl, bl = 3, ((n - 192) << 8) + data[i + 2] + 192
+            else:
+                hl, bl = 6, int.from_bytes(data[i + 2 : i + 6], "big")
+        else:
+            tag, lt = (b >> 2) & 0x0F, b & 3
+            ln = {0: 1, 1: 2, 2: 4}[lt]
+            hl, bl = 1 + ln, int.from_bytes(data[i + 1 : i + 1 + ln], "big")
+        yield i, tag, hl, bl
+        i += hl + bl
+
+
+def corrupt_signature_by(data, keyid):
+    """Flip the last byte of the signature packets that name keyid."""
+    out = bytearray(data)
+    want = bytes.fromhex(keyid)
+    hits = 0
+    for start, tag, hl, bl in packets(data):
+        body = data[start + hl : start + hl + bl]
+        if tag == 2 and want in body:
+            out[start + hl + bl - 1] ^= 0x01
+            hits += 1
+    assert hits, "no signature by that key"
+    return bytes(out)

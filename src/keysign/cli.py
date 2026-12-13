@@ -14,6 +14,10 @@ Workflow:
 
 'keysign all LIST' runs fetch, sign and prepare in one go.
 
+The other way round, signatures others made on your key:
+
+  keysign receive ~/Maildir     # import them from the mails, checked
+
 Key list format (one key per line, '#' starts a comment):
 
   <status> <long keyid> <fingerprint> <name <email>>
@@ -28,7 +32,9 @@ Settings are read from the file given with --config, else from
 """
 
 import argparse
+import email
 import email.encoders
+import email.policy
 import email.utils
 import functools
 import hashlib
@@ -36,6 +42,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 import urllib.error
 import urllib.parse
@@ -137,9 +144,10 @@ class Config:
 # ---------------------------------------------------------------- gpg
 
 
-def gpg(*args, input=None, check=True):
+def gpg(*args, input=None, check=True, home=None):
+    homedir = ["--homedir", str(home)] if home else []
     r = subprocess.run(
-        ["gpg", "--batch", *args], input=input, capture_output=True
+        ["gpg", "--batch", *homedir, *args], input=input, capture_output=True
     )
     if check and r.returncode:
         err = r.stderr.decode(errors="replace")
@@ -747,6 +755,337 @@ def cmd_status(args, cfg):
             print(f"{'':21}{mark:8} {mail:7} {u['uid']}")
 
 
+# ---------------------------------------------------------------- receive
+
+KEY_BLOCK = re.compile(
+    rb"-----BEGIN PGP PUBLIC KEY BLOCK-----.*?"
+    rb"-----END PGP PUBLIC KEY BLOCK-----",
+    re.S,
+)
+PGP_MESSAGE = re.compile(
+    rb"-----BEGIN PGP MESSAGE-----.*?-----END PGP MESSAGE-----", re.S
+)
+
+
+def received_file(cfg):
+    return cfg.maildir / "received"
+
+
+def read_received(cfg):
+    try:
+        return set(received_file(cfg).read_text().split())
+    except FileNotFoundError:
+        return set()
+
+
+def add_received(cfg, digest):
+    cfg.maildir.mkdir(parents=True, exist_ok=True)
+    with received_file(cfg).open("a") as f:
+        f.write(digest + "\n")
+
+
+def mail_files(paths):
+    """The mails in maildirs (new/ and cur/), directories or files."""
+    for p in map(Path, paths):
+        if (p / "cur").is_dir() or (p / "new").is_dir():
+            for sub in ("new", "cur"):
+                if (p / sub).is_dir():
+                    yield from sorted(
+                        f for f in (p / sub).iterdir() if f.is_file()
+                    )
+        elif p.is_dir():
+            yield from sorted(f for f in p.iterdir() if f.is_file())
+        elif p.is_file():
+            yield p
+        else:
+            die(f"no such mail, maildir or directory: {p}")
+
+
+def key_blobs(data, problems, depth=0):
+    """Every OpenPGP key in a mail: attached, inline, or inside an
+    encrypted part (decrypted with gpg, so it may ask for a PIN or a
+    passphrase). Problems go to the problems list."""
+    blobs = list(KEY_BLOCK.findall(data))
+    if depth > 3:
+        return blobs
+    msg = email.message_from_bytes(data, policy=email.policy.compat32)
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, bytes):
+            continue
+        blobs += KEY_BLOCK.findall(payload)
+        if part.get_content_type() == "application/pgp-keys" and (
+            not KEY_BLOCK.search(payload)
+        ):
+            blobs.append(payload)  # a binary key
+        for enc in PGP_MESSAGE.findall(payload):
+            r = gpg("--decrypt", input=enc, check=False)
+            if r.returncode or not r.stdout:
+                err = r.stderr.decode(errors="replace").strip().splitlines()
+                problems.append(
+                    "cannot decrypt" + (f": {err[-1]}" if err else "")
+                )
+                continue
+            blobs += key_blobs(r.stdout, problems, depth + 1)
+    unique = []
+    for b in blobs:
+        if b not in unique:
+            unique.append(b)
+    return unique
+
+
+def certifications(r, fpr):
+    """Third-party certifications on the key fpr in a --with-colons
+    listing: {(uid, issuer keyid, created, sig|rev): (status, issuer fpr)}.
+    """
+    own_keyid = fpr[-16:]
+    sigs = {}
+    in_key = want_fpr = False
+    uid = None
+    for f in colons(r):
+        t = f[0]
+        if t == "pub":
+            in_key, want_fpr, uid = False, True, None
+        elif t == "fpr" and want_fpr:
+            in_key, want_fpr = f[9] == fpr, False
+        elif t == "uid":
+            uid = unescape(f[9])
+        elif t in ("sub", "uat"):
+            uid = None
+        elif t in ("sig", "rev") and in_key and uid:
+            keyid = f[4].upper()
+            if keyid == own_keyid:
+                continue
+            issuer = f[12].upper() if len(f) > 12 else ""
+            sigs[(uid, keyid, f[5], t)] = (f[1], issuer)
+    return sigs
+
+
+def local_certifications(cfg, home=None):
+    r = gpg(
+        "--with-colons",
+        "--fixed-list-mode",
+        "--check-sigs",
+        cfg.fpr,
+        check=False,
+        home=home,
+    )
+    return certifications(r, cfg.fpr)
+
+
+def blob_certifications(cfg, blob):
+    r = gpg(
+        "--with-colons",
+        "--fixed-list-mode",
+        "--with-sig-list",
+        "--show-keys",
+        input=blob,
+        check=False,
+    )
+    return certifications(r, cfg.fpr)
+
+
+def find_signer(cfg, keyid, issuer, sender):
+    """The signer's key from the keyring, kernel.org, WKD of the sender's
+    address or the keyservers: (key data, source, name) or None."""
+    sources = [
+        ("keyring", lambda: gpg("--export", "0x" + keyid, check=False).stdout),
+        ("kernel.org", lambda: cfg.kernel_key(keyid)),
+        ("wkd", lambda: wkd_lookup(sender)),
+    ] + [
+        (ks, functools.partial(keyserver_lookup, ks, "0x" + (issuer or keyid)))
+        for ks in cfg.keyservers
+    ]
+    for src, get in sources:
+        data = get()
+        if not data:
+            continue
+        for k in keys_in(data):
+            if k["fpr"] and k["fpr"].endswith(keyid):
+                if issuer and k["fpr"] != issuer:
+                    continue
+                # Only that key, not whatever else came with it.
+                with tempfile.TemporaryDirectory() as d:
+                    gpg("--import", input=data, check=False, home=d)
+                    one = gpg("--export", k["fpr"], check=False, home=d).stdout
+                    gpg_kill(d)
+                name = k["uids"][0] if k["uids"] else ""
+                return one, src, name
+    return None
+
+
+def gpg_kill(home):
+    subprocess.run(
+        ["gpgconf", "--homedir", str(home), "--kill", "all"],
+        capture_output=True,
+    )
+
+
+def merge_checked(cfg, blob, signer_keys, keep_unchecked):
+    """Merge the blob into a copy of our public key in a scratch keyring
+    with the signers' keys; return (certifications there, our key).
+
+    Without keep_unchecked, import-clean drops signatures whose signer
+    key is not there."""
+    own = gpg("--export", cfg.fpr).stdout
+    shm = "/dev/shm" if os.path.isdir("/dev/shm") else None
+    with tempfile.TemporaryDirectory(dir=shm) as d:
+        gpg("--import", input=own, home=d)
+        for data in signer_keys:
+            gpg("--import", input=data, check=False, home=d)
+        opts = "no-import-clean" if keep_unchecked else "import-clean"
+        gpg(
+            "--import-options",
+            opts,
+            "--import",
+            input=blob,
+            check=False,
+            home=d,
+        )
+        sigs = local_certifications(cfg, home=d)
+        merged = gpg(
+            "--export-options",
+            "no-export-clean,no-export-minimal",
+            "--export",
+            cfg.fpr,
+            home=d,
+        ).stdout
+        gpg_kill(d)
+    return sigs, merged
+
+
+def ask(prompt):
+    if not sys.stdin.isatty():
+        return False
+    try:
+        return input(prompt).strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def cmd_receive(args, cfg):
+    cfg.check_pgpkeys()
+    done = read_received(cfg)
+    totals = {"new": 0, "unchecked": 0, "bad": 0, "skipped": 0, "mails": 0}
+    signer_cache: dict[str, tuple | None] = {}
+    for path in mail_files(args.paths):
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in done and not args.again:
+            continue
+        totals["mails"] += 1
+        msg = email.message_from_bytes(data, policy=email.policy.default)
+        sender = str(msg.get("From", ""))
+        _, sender_addr = email.utils.parseaddr(sender)
+        print(f"mail     {sender}  ({path.name})")
+        problems: list[str] = []
+        blobs = key_blobs(data, problems)
+        finished = not problems
+        for p in problems:
+            print(f"  PROBLEM  {p}")
+        ours = []
+        for b in blobs:
+            for k in keys_in(b):
+                if k["fpr"] == cfg.fpr:
+                    ours.append(b)
+                else:
+                    print(f"  ignore   other key {k['fpr']}")
+        if not ours and not problems:
+            print("  nokey    no copy of your key in it")
+        for blob in ours:
+            have = local_certifications(cfg)
+            new = {
+                k: v
+                for k, v in blob_certifications(cfg, blob).items()
+                if k not in have
+            }
+            if not new:
+                print("  have     nothing new")
+                continue
+            signers: dict[str, str] = {}
+            for (_, keyid, _, _), (_, issuer) in new.items():
+                signers.setdefault(keyid, issuer)
+            keys, names, unknown = [], {}, []
+            for keyid, issuer in signers.items():
+                if keyid not in signer_cache:
+                    signer_cache[keyid] = find_signer(
+                        cfg, keyid, issuer, sender_addr
+                    )
+                found = signer_cache[keyid]
+                if found:
+                    keys.append(found[0])
+                    names[keyid] = f"{found[2]}  ({found[1]})"
+                else:
+                    unknown.append(keyid)
+            keep = False
+            if unknown:
+                ids = ", ".join(unknown)
+                print(f"  unknown  signer key {ids} found nowhere ({sender})")
+                if args.unverified == "import":
+                    keep = True
+                elif args.unverified == "ask":
+                    keep = ask(
+                        f"  import the signature(s) of {ids} unchecked? [y/N] "
+                    )
+                if not keep:
+                    finished = False
+            sigs, merged = merge_checked(cfg, blob, keys, keep)
+            bad = False
+            for key in sorted(new):
+                uid, keyid, _, kind = key
+                status = sigs.get(key, ("gone", ""))[0]
+                what = "revocation" if kind == "rev" else "signature"
+                who = names.get(keyid, f"{keyid}  {sender}")
+                if status == "!":
+                    print(f"  new      {who}  on {uid}")
+                    totals["new"] += 1
+                elif status == "-":
+                    print(
+                        f"  BAD      {who}  on {uid}  ({what} doesn't verify)"
+                    )
+                    totals["bad"] += 1
+                    bad = True
+                elif status == "gone" and keyid in names:
+                    # import-clean drops what doesn't verify
+                    print(
+                        f"  BAD      {who}  on {uid}  ({what} doesn't "
+                        "verify, dropped)"
+                    )
+                    totals["bad"] += 1
+                elif status == "gone":
+                    print(
+                        f"  skip     {who}  on {uid}  (signer key not found)"
+                    )
+                    totals["skipped"] += 1
+                else:
+                    print(f"  UNCHECKED {who}  on {uid}")
+                    totals["unchecked"] += 1
+            if bad:
+                print("  BAD      nothing from this copy imported")
+                finished = False
+                continue
+            if args.dry_run:
+                continue
+            gpg(
+                "--import-options", "no-import-clean", "--import", input=merged
+            )
+        if finished and not args.dry_run:
+            add_received(cfg, digest)
+    if args.dry_run:
+        print("\n(dry run: nothing imported)")
+    extra = "".join(
+        f", {totals[k]} {k if k != 'bad' else 'BAD'}"
+        for k in ("unchecked", "skipped", "bad")
+        if totals[k]
+    )
+    print(
+        f"\n{totals['mails']} mail(s): {totals['new']} new signature(s)"
+        + extra
+    )
+
+
 def cmd_all(args, cfg):
     cmd_fetch(args, cfg)
     print()
@@ -830,6 +1169,22 @@ def main():
         "-v", "--verbose", action="store_true", help="show every UID"
     )
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser(
+        "receive", help="import the signatures others made on your key"
+    )
+    p.add_argument("paths", nargs="+", help="maildir, directory or mail files")
+    p.add_argument(
+        "--unverified",
+        choices=("ask", "skip", "import"),
+        default="ask",
+        help="signatures whose signer key is found nowhere (default: ask)",
+    )
+    p.add_argument(
+        "--again", action="store_true", help="also mails received before"
+    )
+    p.add_argument("-n", "--dry-run", action="store_true")
+    p.set_defaults(func=cmd_receive)
 
     p = sub.add_parser("all", help="fetch, sign and prepare")
     p.add_argument("list")
