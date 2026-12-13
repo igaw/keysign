@@ -116,7 +116,7 @@ class KeysignTestCase(unittest.TestCase):
     carol: str
     mallory: str
     signer: str
-    signer_secret: bytes
+    signer_home: Path
 
     @classmethod
     def setUpClass(cls):
@@ -131,18 +131,15 @@ class KeysignTestCase(unittest.TestCase):
         cls.carol = gen_key(cls.src, "Carol <carol@example.org>")
         cls.mallory = gen_key(cls.src, "Mallory <alice@example.org>")
 
-        signer_home = new_home(cls.tmp, "signer")
-        cls.signer = gen_key(signer_home, "Test Signer <signer@example.net>")
-        cls.signer_secret = gpg_in(
-            signer_home,
-            "--pinentry-mode",
-            "loopback",
-            "--passphrase",
-            "",
-            "--export-secret-keys",
-            cls.signer,
+        # Copied into each test's home, not exported and imported:
+        # libgcrypt 1.12.0 (Ubuntu 26.04) often fails to convert an
+        # imported cv25519 secret key, decryption then says "Bad secret
+        # key" (https://dev.gnupg.org/T8094, fixed in 1.12.1).
+        cls.signer_home = new_home(cls.tmp, "signer")
+        cls.signer = gen_key(
+            cls.signer_home, "Test Signer <signer@example.net>"
         )
-        kill_agent(signer_home)
+        kill_agent(cls.signer_home)
 
     @classmethod
     def tearDownClass(cls):
@@ -151,8 +148,10 @@ class KeysignTestCase(unittest.TestCase):
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(dir=self.tmp))
-        self.home = new_home(self.dir, "gnupg")
-        gpg_in(self.home, "--import", input=self.signer_secret)
+        self.home = self.dir / "gnupg"
+        shutil.copytree(
+            self.signer_home, self.home, ignore=shutil.ignore_patterns("S.*")
+        )
         env = mock.patch.dict(os.environ, {"GNUPGHOME": str(self.home)})
         env.start()
         self.addCleanup(env.stop)
