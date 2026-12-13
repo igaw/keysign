@@ -38,6 +38,7 @@ import email.policy
 import email.utils
 import functools
 import hashlib
+import mailbox
 import os
 import re
 import subprocess
@@ -784,21 +785,35 @@ def add_received(cfg, digest):
         f.write(digest + "\n")
 
 
+def is_mbox(path):
+    with path.open("rb") as f:
+        return f.read(5) == b"From "
+
+
 def mail_files(paths):
-    """The mails in maildirs (new/ and cur/), directories or files."""
+    """(label, bytes) of every mail in maildirs (new/ and cur/),
+    directories, mbox files or single mail files."""
+    files = []
     for p in map(Path, paths):
         if (p / "cur").is_dir() or (p / "new").is_dir():
             for sub in ("new", "cur"):
                 if (p / sub).is_dir():
-                    yield from sorted(
+                    files += sorted(
                         f for f in (p / sub).iterdir() if f.is_file()
                     )
         elif p.is_dir():
-            yield from sorted(f for f in p.iterdir() if f.is_file())
+            files += sorted(f for f in p.iterdir() if f.is_file())
         elif p.is_file():
-            yield p
+            files.append(p)
         else:
             die(f"no such mail, maildir or directory: {p}")
+    for f in files:
+        if is_mbox(f):
+            box = mailbox.mbox(f, create=False)
+            for n, key in enumerate(box.keys(), 1):
+                yield f"{f.name} #{n}", box.get_bytes(key)
+        else:
+            yield f.name, f.read_bytes()
 
 
 def key_blobs(data, problems, depth=0):
@@ -970,8 +985,7 @@ def cmd_receive(args, cfg):
     done = read_received(cfg)
     totals = {"new": 0, "unchecked": 0, "bad": 0, "skipped": 0, "mails": 0}
     signer_cache: dict[str, tuple | None] = {}
-    for path in mail_files(args.paths):
-        data = path.read_bytes()
+    for label, data in mail_files(args.paths):
         digest = hashlib.sha256(data).hexdigest()
         if digest in done and not args.again:
             continue
@@ -979,7 +993,7 @@ def cmd_receive(args, cfg):
         msg = email.message_from_bytes(data, policy=email.policy.default)
         sender = str(msg.get("From", ""))
         _, sender_addr = email.utils.parseaddr(sender)
-        print(f"mail     {sender}  ({path.name})")
+        print(f"mail     {sender}  ({label})")
         problems: list[str] = []
         blobs = key_blobs(data, problems)
         finished = not problems
@@ -1173,7 +1187,9 @@ def main():
     p = sub.add_parser(
         "receive", help="import the signatures others made on your key"
     )
-    p.add_argument("paths", nargs="+", help="maildir, directory or mail files")
+    p.add_argument(
+        "paths", nargs="+", help="maildirs, directories, mbox or mail files"
+    )
     p.add_argument(
         "--unverified",
         choices=("ask", "skip", "import"),

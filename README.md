@@ -171,7 +171,7 @@ keysign, or by hand).
 
 ```sh
 keysign receive -n ~/Maildir      # dry run: what would be imported
-keysign receive ~/Maildir         # a maildir, a directory or mail files
+keysign receive ~/Maildir         # maildirs, directories, mbox or .eml files
 ```
 
 For every mail, keysign finds the copies of your key in it: attached,

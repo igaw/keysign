@@ -873,6 +873,23 @@ class TestReceive(KeysignTestCase):
         self.assertIn("BAD", out)
         self.assertEqual(self.certifiers(), set())
 
+    def test_mbox(self):
+        self.publish_kernel_org(self.alice)
+        self.publish_kernel_org(self.carol)
+        box = self.dir / "keys.mbox"
+        box.write_bytes(
+            b"From a@example.org Mon Oct  5 21:28:06 2026\n"
+            + self.encrypted_mail(self.alice, "a@example.org")
+            + b"\nFrom c@example.org Mon Oct  5 21:29:06 2026\n"
+            + self.encrypted_mail(self.carol, "c@example.org")
+        )
+        out, _ = self.run_cli("receive", str(box))
+        self.assertIn("keys.mbox #2", out)
+        self.assertIn("2 mail(s): 2 new signature(s)", out)
+        self.assertEqual(
+            self.certifiers(), {self.alice[-16:], self.carol[-16:]}
+        )
+
 
 def packets(data):
     """(tag, header length, body length) of each OpenPGP packet."""
