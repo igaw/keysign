@@ -729,17 +729,19 @@ class TestReceive(KeysignTestCase):
         kill_agent(home)
         return data
 
-    def encrypted_mail(self, by, sender):
-        """caff/keysign style: PGP/MIME, encrypted to us."""
+    def encrypted_mail(self, by, sender, sign_as=None):
+        """caff/keysign style: PGP/MIME, encrypted to us (and signed)."""
         inner = (
             b"Content-Type: multipart/mixed; boundary=XX\n\nhi\n--XX\n"
             b"Content-Type: application/pgp-keys\n\n"
             + self.signed_copy(by)
             + b"\n--XX--\n"
         )
+        sign = ["--sign", "--local-user", sign_as] if sign_as else []
         enc = gpg_in(
             self.src,
             "--armor",
+            *sign,
             "--encrypt",
             "--trust-model",
             "always",
@@ -871,7 +873,20 @@ class TestReceive(KeysignTestCase):
         )
         out, _ = self.run_cli("receive", str(self.dir / "forged.eml"))
         self.assertIn("BAD", out)
+        self.assertIn("bad signature", out)
         self.assertEqual(self.certifiers(), set())
+
+    def test_signed_and_encrypted_mail(self):
+        # Signed by carol, whose key we don't have: gpg exits non-zero,
+        # but the decryption worked.
+        self.publish_kernel_org(self.alice)
+        self.deliver(
+            "1",
+            self.encrypted_mail(self.alice, "a@example.org", self.carol),
+        )
+        out, _ = self.run_cli("receive", str(self.inbox))
+        self.assertNotIn("cannot decrypt", out)
+        self.assertEqual(self.certifiers(), {self.alice[-16:]})
 
     def test_mbox(self):
         self.publish_kernel_org(self.alice)

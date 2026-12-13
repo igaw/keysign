@@ -836,9 +836,15 @@ def key_blobs(data, problems, depth=0):
         ):
             blobs.append(payload)  # a binary key
         for enc in PGP_MESSAGE.findall(payload):
-            r = gpg("--decrypt", input=enc, check=False)
-            if r.returncode or not r.stdout:
-                err = r.stderr.decode(errors="replace").strip().splitlines()
+            # Signed and encrypted mails make gpg exit non-zero when
+            # the sender's key is missing; only the decryption counts.
+            r = gpg("--status-fd", "2", "--decrypt", input=enc, check=False)
+            if b"[GNUPG:] DECRYPTION_OKAY" not in r.stderr or not r.stdout:
+                err = [
+                    line
+                    for line in r.stderr.decode(errors="replace").splitlines()
+                    if line.startswith("gpg:")
+                ]
                 problems.append(
                     "cannot decrypt" + (f": {err[-1]}" if err else "")
                 )
@@ -971,6 +977,47 @@ def merge_checked(cfg, blob, signer_keys, keep_unchecked):
     return sigs, merged
 
 
+HASHES = {"1": "MD5", "2": "SHA-1", "3": "RIPEMD-160"}
+
+
+def why_dropped(cfg, blob, signer_key, key):
+    """Why import-clean dropped a signature: checked again without it."""
+    shm = "/dev/shm" if os.path.isdir("/dev/shm") else None
+    with tempfile.TemporaryDirectory(dir=shm) as d:
+        gpg("--import", input=gpg("--export", cfg.fpr).stdout, home=d)
+        gpg("--import", input=signer_key, check=False, home=d)
+        gpg("--import", input=blob, check=False, home=d)
+        r = gpg(
+            "--with-colons",
+            "--fixed-list-mode",
+            "--check-sigs",
+            cfg.fpr,
+            check=False,
+            home=d,
+        )
+        gpg_kill(d)
+    signer = keys_in(signer_key)
+    uid = None
+    for f in colons(r):
+        if f[0] == "uid":
+            uid = unescape(f[9])
+        elif f[0] in ("sub", "uat"):
+            uid = None
+        elif f[0] in ("sig", "rev") and (uid, f[4].upper(), f[5], f[0]) == key:
+            reasons = []
+            if f[1] == "-":
+                reasons.append("bad signature")
+            if len(f) > 15 and f[15] in HASHES:
+                reasons.append(f"{HASHES[f[15]]} hash")
+            if signer and signer[0]["validity"] in ("e", "r"):
+                state = (
+                    "expired" if signer[0]["validity"] == "e" else "revoked"
+                )
+                reasons.append(f"signer key {state}")
+            return ", ".join(reasons) or "gpg doesn't accept it"
+    return "gpg doesn't accept it"
+
+
 def ask(prompt):
     if not sys.stdin.isatty():
         return False
@@ -983,7 +1030,14 @@ def ask(prompt):
 def cmd_receive(args, cfg):
     cfg.check_pgpkeys()
     done = read_received(cfg)
-    totals = {"new": 0, "unchecked": 0, "bad": 0, "skipped": 0, "mails": 0}
+    totals = {
+        "new": 0,
+        "unchecked": 0,
+        "bad": 0,
+        "dropped": 0,
+        "skipped": 0,
+        "mails": 0,
+    }
     signer_cache: dict[str, tuple | None] = {}
     for label, data in mail_files(args.paths):
         digest = hashlib.sha256(data).hexdigest()
@@ -1022,6 +1076,7 @@ def cmd_receive(args, cfg):
             for (_, keyid, _, _), (_, issuer) in new.items():
                 signers.setdefault(keyid, issuer)
             keys, names, unknown = [], {}, []
+            signer_data: dict[str, bytes] = {}
             for keyid, issuer in signers.items():
                 if keyid not in signer_cache:
                     signer_cache[keyid] = find_signer(
@@ -1030,6 +1085,7 @@ def cmd_receive(args, cfg):
                 found = signer_cache[keyid]
                 if found:
                     keys.append(found[0])
+                    signer_data[keyid] = found[0]
                     names[keyid] = f"{found[2]}  ({found[1]})"
                 else:
                     unknown.append(keyid)
@@ -1062,12 +1118,12 @@ def cmd_receive(args, cfg):
                     totals["bad"] += 1
                     bad = True
                 elif status == "gone" and keyid in names:
-                    # import-clean drops what doesn't verify
-                    print(
-                        f"  BAD      {who}  on {uid}  ({what} doesn't "
-                        "verify, dropped)"
-                    )
-                    totals["bad"] += 1
+                    # import-clean dropped it: find out why
+                    why = why_dropped(cfg, blob, signer_data[keyid], key)
+                    bad_sig = "bad signature" in why
+                    label = "BAD     " if bad_sig else "dropped "
+                    print(f"  {label} {who}  on {uid}  ({what}: {why})")
+                    totals["bad" if bad_sig else "dropped"] += 1
                 elif status == "gone":
                     print(
                         f"  skip     {who}  on {uid}  (signer key not found)"
@@ -1091,7 +1147,7 @@ def cmd_receive(args, cfg):
         print("\n(dry run: nothing imported)")
     extra = "".join(
         f", {totals[k]} {k if k != 'bad' else 'BAD'}"
-        for k in ("unchecked", "skipped", "bad")
+        for k in ("unchecked", "skipped", "dropped", "bad")
         if totals[k]
     )
     print(
